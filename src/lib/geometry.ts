@@ -170,6 +170,43 @@ export function sample_bezier_quadratic(p0: Vec3, p1: Vec3, p2: Vec3, count: num
     return result;
 }
 
+export function create_radial_curve(center: Vec3, edge: Vec3, dz: number, count: number): Vec3[] {
+    const dist = Math.sqrt((edge[0] - center[0])**2 + (edge[1] - center[1])**2);
+    if (dist === 0) return sample_linear(center, edge, count);
+    const handle_len = dist / 3;
+    const dirX = (center[0] - edge[0]) / dist;
+    const dirY = (center[1] - edge[1]) / dist;
+    const p2: Vec3 = [
+        edge[0] + dirX * handle_len,
+        edge[1] + dirY * handle_len,
+        edge[2] - dz * handle_len
+    ];
+    const p1: Vec3 = [
+        center[0] - dirX * handle_len,
+        center[1] - dirY * handle_len,
+        center[2]
+    ];
+    return sample_bezier_cubic(center, p1, p2, edge, count);
+}
+
+export function sample_bezier_cubic(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, count: number): Vec3[] {
+    const result: Vec3[] = [];
+    for (let i = 0; i < count; i++) {
+        const t = i / (count - 1);
+        const mt = 1.0 - t;
+        const w0 = mt * mt * mt;
+        const w1 = 3 * mt * mt * t;
+        const w2 = 3 * mt * t * t;
+        const w3 = t * t * t;
+        result.push([
+            w0 * p0[0] + w1 * p1[0] + w2 * p2[0] + w3 * p3[0],
+            w0 * p0[1] + w1 * p1[1] + w2 * p2[1] + w3 * p3[1],
+            w0 * p0[2] + w1 * p1[2] + w2 * p2[2] + w3 * p3[2]
+        ]);
+    }
+    return result;
+}
+
 export function coons_patch(bottom: Vec3[], top: Vec3[], left: Vec3[], right: Vec3[]): Vec3[][] {
     const u_div = bottom.length - 1;
     const v_div = left.length - 1;
@@ -242,6 +279,8 @@ export interface ArmSpec {
     width: number;
     pavement_width_left: number;
     pavement_width_right: number;
+    slope?: number;
+    getZAtRadius?: (r: number) => { z: number, dz: number };
 }
 
 export interface PatchSpec {
@@ -266,6 +305,198 @@ export interface ArmBoundary {
     fill_color: string;
 }
 
+export class RoadSegmentGenerator {
+    width: number;
+    pave_left: number;
+    pave_right: number;
+    bridge_depth: number;
+    bridge_inset: number;
+    curb_height: number;
+    guard_rail_height: number;
+    guard_rail_thickness: number;
+
+    constructor(
+        width: number = 10.0,
+        pave_left: number = 2.0,
+        pave_right: number = 2.0,
+        bridge_depth: number = 1.5,
+        bridge_inset: number = 1.5,
+        curb_height: number = 0.15,
+        guard_rail_height: number = 0.8,
+        guard_rail_thickness: number = 0.2
+    ) {
+        this.width = width;
+        this.pave_left = pave_left;
+        this.pave_right = pave_right;
+        this.bridge_depth = bridge_depth;
+        this.bridge_inset = bridge_inset;
+        this.curb_height = curb_height;
+        this.guard_rail_height = guard_rail_height;
+        this.guard_rail_thickness = guard_rail_thickness;
+    }
+
+    build_segment(curve: Vec3[], fill_color: string = "#333333"): { patches: PatchSpec[] } {
+        if (curve.length < 2) return { patches: [] };
+
+        const patches: PatchSpec[] = [];
+        const N = curve.length;
+
+        const tangents: Vec3[] = [];
+        const normals: Vec3[] = [];
+
+        for (let i = 0; i < N; i++) {
+            let t: Vec3;
+            if (i === 0) {
+                t = v_norm(v_sub(curve[1], curve[0]));
+            } else if (i === N - 1) {
+                t = v_norm(v_sub(curve[N - 1], curve[N - 2]));
+            } else {
+                t = v_norm(v_sub(curve[i + 1], curve[i - 1]));
+            }
+            // Roadnet coordinate system: Z is up, Y is forward, X is right
+            // We want the normal to point left in the XY plane
+            const n = v_norm([-t[1], t[0], 0]);
+            tangents.push(t);
+            normals.push(n);
+        }
+
+        const half_w = this.width / 2;
+        const pave_l = this.pave_left;
+        const pave_r = this.pave_right;
+
+        // Generate lines
+        const center_line = curve;
+        const left_inner = curve.map((p, i) => v_add(p, v_scale(normals[i], half_w)));
+        const right_inner = curve.map((p, i) => v_add(p, v_scale(normals[i], -half_w)));
+        
+        const left_outer = curve.map((p, i) => v_add(p, v_scale(normals[i], half_w + pave_l)));
+        const right_outer = curve.map((p, i) => v_add(p, v_scale(normals[i], -(half_w + pave_r))));
+
+        // Road Surface
+        patches.push({
+            name: "Road Surface",
+            grid: [left_inner, right_inner],
+            fill_color: fill_color,
+            alpha: 1.0
+        });
+
+        // Left Curb Drop
+        const left_inner_raised = left_inner.map(p => [p[0], p[1], p[2] + this.curb_height] as Vec3);
+        patches.push({
+            name: "Left Curb Drop",
+            grid: [left_inner, left_inner_raised],
+            fill_color: "#737373",
+            alpha: 1.0
+        });
+
+        // Left Pavement
+        const left_outer_raised = left_outer.map(p => [p[0], p[1], p[2] + this.curb_height] as Vec3);
+        patches.push({
+            name: "Left Pavement",
+            grid: [left_outer_raised, left_inner_raised],
+            fill_color: "#a3a3a3",
+            alpha: 1.0
+        });
+
+        // Right Curb Drop
+        const right_inner_raised = right_inner.map(p => [p[0], p[1], p[2] + this.curb_height] as Vec3);
+        patches.push({
+            name: "Right Curb Drop",
+            grid: [right_inner_raised, right_inner],
+            fill_color: "#737373",
+            alpha: 1.0
+        });
+
+        // Right Pavement
+        const right_outer_raised = right_outer.map(p => [p[0], p[1], p[2] + this.curb_height] as Vec3);
+        patches.push({
+            name: "Right Pavement",
+            grid: [right_inner_raised, right_outer_raised],
+            fill_color: "#a3a3a3",
+            alpha: 1.0
+        });
+
+        // Superstructure Sides
+        const left_bottom = left_outer.map((p, i) => v_add([p[0], p[1], p[2] - this.bridge_depth], v_scale(normals[i], -this.bridge_inset)));
+        patches.push({
+            name: "Left Superstructure Side",
+            grid: [left_bottom, left_outer_raised],
+            fill_color: "#888888",
+            alpha: 1.0
+        });
+
+        const right_bottom = right_outer.map((p, i) => v_add([p[0], p[1], p[2] - this.bridge_depth], v_scale(normals[i], this.bridge_inset)));
+        patches.push({
+            name: "Right Superstructure Side",
+            grid: [right_bottom, right_outer_raised],
+            fill_color: "#888888",
+            alpha: 1.0
+        });
+
+        // Bottom Face
+        patches.push({
+            name: "Bottom Face",
+            grid: [right_bottom, left_bottom],
+            fill_color: "#777777",
+            alpha: 1.0
+        });
+
+        // Guard Rails
+        patches.push(...this.build_guard_rail(left_outer_raised, normals, false));
+        patches.push(...this.build_guard_rail(right_outer_raised, normals, true));
+
+        return { patches };
+    }
+
+    private build_guard_rail(
+        curve: Vec3[],
+        normals: Vec3[],
+        point_right: boolean
+    ): PatchSpec[] {
+        if (this.guard_rail_height <= 0 || this.guard_rail_thickness <= 0) return [];
+
+        const patches: PatchSpec[] = [];
+        
+        const h_top = this.guard_rail_height * 0.8;
+        const h_bottom = this.guard_rail_height * 0.4;
+        const h_mid = (h_top + h_bottom) / 2;
+        const h_q3 = h_bottom + (h_top - h_bottom) * 0.75;
+        const h_q1 = h_bottom + (h_top - h_bottom) * 0.25;
+
+        const profile = [
+            { offset: this.guard_rail_thickness, z: h_top },
+            { offset: 0, z: h_q3 },
+            { offset: this.guard_rail_thickness, z: h_mid },
+            { offset: 0, z: h_q1 },
+            { offset: this.guard_rail_thickness, z: h_bottom }
+        ];
+
+        const rail_lines: Vec3[][] = profile.map(prof => 
+            curve.map((p, i) => {
+                const n = normals[i];
+                const nx = point_right ? -n[0] : n[0];
+                const ny = point_right ? -n[1] : n[1];
+                return [
+                    p[0] + nx * prof.offset,
+                    p[1] + ny * prof.offset,
+                    p[2] + prof.z
+                ] as Vec3;
+            })
+        );
+
+        for (let i = 0; i < profile.length - 1; i++) {
+            patches.push({
+                name: `Rail Strip ${i}`,
+                grid: point_right ? [rail_lines[i], rail_lines[i + 1]] : [rail_lines[i + 1], rail_lines[i]],
+                fill_color: "#cbd5e1",
+                alpha: 1.0
+            });
+        }
+
+        return patches;
+    }
+}
+
 export class NWayJunctionGenerator {
     center: Vec3;
     arm_length: number;
@@ -287,7 +518,7 @@ export class NWayJunctionGenerator {
         this.fillet_radius = fillet_radius;
     }
 
-    build_case(arms: ArmSpec[], intersection_height: number = 0, guardRailHeight: number = 0.8, guardRailThickness: number = 0.2, bridge_depth: number = 1.5, bridge_inset: number = 1.5): { patches: PatchSpec[] } {
+    build_case(arms: ArmSpec[], intersection_height: number = 0, guardRailHeight: number = 0.8, guardRailThickness: number = 0.2, bridge_depth: number = 1.5, bridge_inset: number = 1.5): { patches: PatchSpec[], armData: { id: string, R: number, MC: Vec3 }[] } {
         const sorted_arms = [...arms].sort((a, b) => a.angle_deg - b.angle_deg);
         const N = sorted_arms.length;
         
@@ -399,16 +630,41 @@ export class NWayJunctionGenerator {
         const P_center_bottom: Vec3 = [this.center[0], this.center[1], center_z - bridge_depth];
         
         const MC_bottom: Vec3[] = [];
+        let sum_z = 0;
+        const arm_dz: number[] = [];
         for (let i = 0; i < N; i++) {
-            MC[i][2] = center_z;
-            ML[i][2] = center_z;
-            MR[i][2] = center_z;
-            ML_outer[i][2] = center_z;
-            MR_outer[i][2] = center_z;
-            C[i][2] = center_z;
-            C_outer[i][2] = center_z;
+            let z = center_z;
+            let dz = 0;
+            if (sorted_arms[i].getZAtRadius) {
+                const res = sorted_arms[i].getZAtRadius!(R[i]);
+                z = res.z;
+                dz = res.dz;
+            } else {
+                const slope = sorted_arms[i].slope || 0;
+                z = center_z + slope * R[i];
+                dz = slope;
+            }
+            arm_dz.push(dz);
+            MC[i][2] = z;
+            ML[i][2] = z;
+            MR[i][2] = z;
+            ML_outer[i][2] = z;
+            MR_outer[i][2] = z;
+            ML_bottom[i][2] = z - bridge_depth;
+            MR_bottom[i][2] = z - bridge_depth;
+            sum_z += z;
+        }
+        P_center[2] = sum_z / N;
+        P_center_bottom[2] = P_center[2] - bridge_depth;
+
+        for (let i = 0; i < N; i++) {
+            const next_idx = (i + 1) % N;
+            const z = (ML[i][2] + MR[next_idx][2]) / 2;
+            C[i][2] = z;
+            C_outer[i][2] = z;
+            C_bottom[i][2] = z - bridge_depth;
             
-            const mc_b = [MC[i][0], MC[i][1], center_z - bridge_depth] as Vec3;
+            const mc_b = [MC[i][0], MC[i][1], MC[i][2] - bridge_depth] as Vec3;
             MC_bottom.push(mc_b);
         }
         
@@ -419,17 +675,23 @@ export class NWayJunctionGenerator {
             ArcMid.push([
                 0.25 * ML[i][0] + 0.5 * C[i][0] + 0.25 * MR[next_idx][0],
                 0.25 * ML[i][1] + 0.5 * C[i][1] + 0.25 * MR[next_idx][1],
-                center_z
+                (ML[i][2] + C[i][2] * 2 + MR[next_idx][2]) / 4
             ]);
             ArcMid_bottom.push([
                 0.25 * ML_bottom[i][0] + 0.5 * C_bottom[i][0] + 0.25 * MR_bottom[next_idx][0],
                 0.25 * ML_bottom[i][1] + 0.5 * C_bottom[i][1] + 0.25 * MR_bottom[next_idx][1],
-                center_z - bridge_depth
+                (ML_bottom[i][2] + C_bottom[i][2] * 2 + MR_bottom[next_idx][2]) / 4
             ]);
         }
         
         const patches: PatchSpec[] = [];
         
+        const arc_dz: number[] = [];
+        for (let i = 0; i < N; i++) {
+            const next_idx = (i + 1) % N;
+            arc_dz.push((arm_dz[i] + arm_dz[next_idx]) / 2);
+        }
+
         for (let i = 0; i < N; i++) {
             const prev_idx = (i - 1 + N) % N;
             const next_idx = (i + 1) % N;
@@ -440,9 +702,9 @@ export class NWayJunctionGenerator {
             patches.push({
                 name: `Hub Right ${i}`,
                 grid: coons_patch(
-                    sample_linear(P_center, ArcMid[prev_idx], this.hub_div + 1),
+                    create_radial_curve(P_center, ArcMid[prev_idx], arc_dz[prev_idx], this.hub_div + 1),
                     sample_linear(MC[i], MR[i], this.hub_div + 1),
-                    sample_linear(P_center, MC[i], this.hub_div + 1),
+                    create_radial_curve(P_center, MC[i], arm_dz[i], this.hub_div + 1),
                     right_arc_half
                 ),
                 fill_color: "#d4d4d4",
@@ -455,9 +717,9 @@ export class NWayJunctionGenerator {
             patches.push({
                 name: `Hub Right Bottom ${i}`,
                 grid: coons_patch(
-                    sample_linear(P_center_bottom, ArcMid_bottom[prev_idx], this.hub_div + 1),
+                    create_radial_curve(P_center_bottom, ArcMid_bottom[prev_idx], arc_dz[prev_idx], this.hub_div + 1),
                     sample_linear(MC_bottom[i], MR_bottom[i], this.hub_div + 1),
-                    sample_linear(P_center_bottom, MC_bottom[i], this.hub_div + 1),
+                    create_radial_curve(P_center_bottom, MC_bottom[i], arm_dz[i], this.hub_div + 1),
                     right_arc_half_b
                 ),
                 fill_color: "#777777",
@@ -470,10 +732,10 @@ export class NWayJunctionGenerator {
             patches.push({
                 name: `Hub Left ${i}`,
                 grid: coons_patch(
-                    sample_linear(ArcMid[i], P_center, this.hub_div + 1),
+                    create_radial_curve(P_center, ArcMid[i], arc_dz[i], this.hub_div + 1).reverse(),
                     sample_linear(ML[i], MC[i], this.hub_div + 1),
                     left_arc_half,
-                    sample_linear(P_center, MC[i], this.hub_div + 1)
+                    create_radial_curve(P_center, MC[i], arm_dz[i], this.hub_div + 1)
                 ),
                 fill_color: "#d4d4d4",
                 alpha: 1.0
@@ -485,48 +747,12 @@ export class NWayJunctionGenerator {
             patches.push({
                 name: `Hub Left Bottom ${i}`,
                 grid: coons_patch(
-                    sample_linear(ArcMid_bottom[i], P_center_bottom, this.hub_div + 1),
+                    create_radial_curve(P_center_bottom, ArcMid_bottom[i], arc_dz[i], this.hub_div + 1).reverse(),
                     sample_linear(ML_bottom[i], MC_bottom[i], this.hub_div + 1),
                     left_arc_half_b,
-                    sample_linear(P_center_bottom, MC_bottom[i], this.hub_div + 1)
+                    create_radial_curve(P_center_bottom, MC_bottom[i], arm_dz[i], this.hub_div + 1)
                 ),
                 fill_color: "#777777",
-                alpha: 1.0
-            });
-            
-            const outer_center = v_add(MC[i], v_scale(D[i], this.arm_length));
-            outer_center[2] = sorted_arms[i].outer_height;
-            const outer_left = v_add(outer_center, v_scale(Norm[i], HalfW[i]));
-            outer_left[2] = sorted_arms[i].outer_height;
-            const outer_right = v_sub(outer_center, v_scale(Norm[i], HalfW[i]));
-            outer_right[2] = sorted_arms[i].outer_height;
-            
-            const outer_pave_left = v_add(outer_center, v_scale(Norm[i], HalfW[i] + PaveL[i]));
-            outer_pave_left[2] = sorted_arms[i].outer_height;
-            const outer_pave_right = v_sub(outer_center, v_scale(Norm[i], HalfW[i] + PaveR[i]));
-            outer_pave_right[2] = sorted_arms[i].outer_height;
-            
-            patches.push({
-                name: `Arm Right ${i}`,
-                grid: coons_patch(
-                    sample_linear(MC[i], MR[i], this.hub_div + 1),
-                    sample_linear(outer_center, outer_right, this.hub_div + 1),
-                    sample_smooth_line(MC[i], outer_center, this.longitudinal_subdivs + 1),
-                    sample_smooth_line(MR[i], outer_right, this.longitudinal_subdivs + 1)
-                ),
-                fill_color: sorted_arms[i].fill_color,
-                alpha: 1.0
-            });
-            
-            patches.push({
-                name: `Arm Left ${i}`,
-                grid: coons_patch(
-                    sample_linear(ML[i], MC[i], this.hub_div + 1),
-                    sample_linear(outer_left, outer_center, this.hub_div + 1),
-                    sample_smooth_line(ML[i], outer_left, this.longitudinal_subdivs + 1),
-                    sample_smooth_line(MC[i], outer_center, this.longitudinal_subdivs + 1)
-                ),
-                fill_color: sorted_arms[i].fill_color,
                 alpha: 1.0
             });
 
@@ -581,127 +807,15 @@ export class NWayJunctionGenerator {
                 fill_color: "#888888",
                 alpha: 1.0
             });
-
-            // 2. Arm Left Pavement
-            const arm_left_inner = sample_smooth_line(ML[i], outer_left, this.longitudinal_subdivs + 1);
-            const arm_left_outer = sample_smooth_line(ML_outer[i], outer_pave_left, this.longitudinal_subdivs + 1);
-            
-            const arm_left_curb_grid: Vec3[][] = [
-                arm_left_inner.map(p => [p[0], p[1], p[2]] as Vec3),
-                arm_left_inner.map(p => [p[0], p[1], p[2] + curb_height] as Vec3)
-            ];
-            
-            patches.push({
-                name: `Arm Left Curb Drop ${i}`,
-                grid: arm_left_curb_grid,
-                fill_color: "#737373",
-                alpha: 1.0
-            });
-            
-            const arm_left_pave_bottom = arm_left_inner.map(p => [p[0], p[1], p[2] + curb_height] as Vec3);
-            const arm_left_pave_top = arm_left_outer.map(p => [p[0], p[1], p[2] + curb_height] as Vec3);
-            
-            const arm_left_pave_grid = coons_patch(
-                arm_left_pave_bottom,
-                arm_left_pave_top,
-                sample_linear(arm_left_pave_bottom[0], arm_left_pave_top[0], pave_div + 1),
-                sample_linear(arm_left_pave_bottom[arm_left_pave_bottom.length - 1], arm_left_pave_top[arm_left_pave_top.length - 1], pave_div + 1)
-            );
-            
-            patches.push({
-                name: `Arm Left Pavement ${i}`,
-                grid: arm_left_pave_grid,
-                fill_color: "#a3a3a3",
-                alpha: 1.0
-            });
-            
-            patches.push(...this.build_guard_rail(arm_left_pave_top, false, guardRailHeight, guardRailThickness, '#a0a0a0', curb_height));
-            
-            const right = [-Norm[i][0], -Norm[i][1], 0] as Vec3;
-            
-            const arm_left_bottom_line = arm_left_outer.map(p => [p[0] + right[0] * bridge_inset, p[1] + right[1] * bridge_inset, p[2] - bridge_depth] as Vec3);
-            
-            const arm_left_superstructure_side = coons_patch(
-                arm_left_pave_top,
-                arm_left_bottom_line,
-                sample_linear(arm_left_pave_top[0], arm_left_bottom_line[0], pave_div + 1),
-                sample_linear(arm_left_pave_top[arm_left_pave_top.length - 1], arm_left_bottom_line[arm_left_bottom_line.length - 1], pave_div + 1)
-            );
-            
-            patches.push({
-                name: `Arm Left Superstructure Side ${i}`,
-                grid: arm_left_superstructure_side,
-                fill_color: "#888888",
-                alpha: 1.0
-            });
-
-            // 3. Arm Right Pavement
-            const arm_right_inner = sample_smooth_line(MR[i], outer_right, this.longitudinal_subdivs + 1);
-            const arm_right_outer = sample_smooth_line(MR_outer[i], outer_pave_right, this.longitudinal_subdivs + 1);
-            
-            const arm_right_curb_grid: Vec3[][] = [
-                arm_right_inner.map(p => [p[0], p[1], p[2]] as Vec3),
-                arm_right_inner.map(p => [p[0], p[1], p[2] + curb_height] as Vec3)
-            ];
-            
-            patches.push({
-                name: `Arm Right Curb Drop ${i}`,
-                grid: arm_right_curb_grid,
-                fill_color: "#737373",
-                alpha: 1.0
-            });
-            
-            const arm_right_pave_bottom = arm_right_inner.map(p => [p[0], p[1], p[2] + curb_height] as Vec3);
-            const arm_right_pave_top = arm_right_outer.map(p => [p[0], p[1], p[2] + curb_height] as Vec3);
-            
-            const arm_right_pave_grid = coons_patch(
-                arm_right_pave_bottom,
-                arm_right_pave_top,
-                sample_linear(arm_right_pave_bottom[0], arm_right_pave_top[0], pave_div + 1),
-                sample_linear(arm_right_pave_bottom[arm_right_pave_bottom.length - 1], arm_right_pave_top[arm_right_pave_top.length - 1], pave_div + 1)
-            );
-            
-            patches.push({
-                name: `Arm Right Pavement ${i}`,
-                grid: arm_right_pave_grid,
-                fill_color: "#a3a3a3",
-                alpha: 1.0
-            });
-            
-            patches.push(...this.build_guard_rail(arm_right_pave_top, true, guardRailHeight, guardRailThickness, '#a0a0a0', curb_height));
-            
-            const arm_right_bottom_line = arm_right_outer.map(p => [p[0] - right[0] * bridge_inset, p[1] - right[1] * bridge_inset, p[2] - bridge_depth] as Vec3);
-            
-            const arm_right_superstructure_side = coons_patch(
-                arm_right_pave_top,
-                arm_right_bottom_line,
-                sample_linear(arm_right_pave_top[0], arm_right_bottom_line[0], pave_div + 1),
-                sample_linear(arm_right_pave_top[arm_right_pave_top.length - 1], arm_right_bottom_line[arm_right_bottom_line.length - 1], pave_div + 1)
-            );
-            
-            patches.push({
-                name: `Arm Right Superstructure Side ${i}`,
-                grid: arm_right_superstructure_side,
-                fill_color: "#888888",
-                alpha: 1.0
-            });
-            
-            const arm_bottom_face = coons_patch(
-                arm_left_bottom_line,
-                arm_right_bottom_line,
-                sample_linear(arm_left_bottom_line[0], arm_right_bottom_line[0], this.hub_div + 1),
-                sample_linear(arm_left_bottom_line[arm_left_bottom_line.length - 1], arm_right_bottom_line[arm_right_bottom_line.length - 1], this.hub_div + 1)
-            );
-            
-            patches.push({
-                name: `Arm Bottom Face ${i}`,
-                grid: arm_bottom_face,
-                fill_color: "#777777",
-                alpha: 1.0
-            });
         }
         
-        return { patches };
+        const armData = sorted_arms.map((arm, i) => ({
+            id: arm.id,
+            R: R[i],
+            MC: MC[i]
+        }));
+        
+        return { patches, armData };
     }
 
     private build_guard_rail(
@@ -766,7 +880,7 @@ export class NWayJunctionGenerator {
         for (let i = 0; i < profile.length - 1; i++) {
             patches.push({
                 name: `Rail Strip ${i}`,
-                grid: [rail_lines[i], rail_lines[i + 1]],
+                grid: point_right ? [rail_lines[i], rail_lines[i + 1]] : [rail_lines[i + 1], rail_lines[i]],
                 fill_color: "#cbd5e1", // Light metallic grey
                 alpha: 1.0
             });
